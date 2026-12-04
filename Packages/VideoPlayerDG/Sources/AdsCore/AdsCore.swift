@@ -8,6 +8,7 @@
 import UIKit
 
 /// Eventos que el proveedor de anuncios comunica hacia arriba (al Coordinator).
+@MainActor
 public protocol AdProviderDelegate: AnyObject {
     /// IMA necesita que el video principal se pause (ej. entra un mid-roll).
     func adProviderDidRequestContentPause(_ provider: AdProvider)
@@ -22,6 +23,7 @@ public protocol AdProviderDelegate: AnyObject {
 }
 
 /// Contrato para inyectar cualquier proveedor publicitario (IMA, Freewheel, etc.)
+@MainActor
 public protocol AdProvider: AnyObject {
     var delegate: AdProviderDelegate? { get set }
     

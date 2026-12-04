@@ -6,31 +6,44 @@
 //
 
 import Foundation
-import Combine
 import PlayerCore
 import AdsCore
 
 /// Orquestador principal que centraliza el estado del reproductor y gestiona
 /// la comunicación entre el motor de contenido y el proveedor de anuncios.
-public final class PlayerCoordinator: ObservableObject {
+
+@MainActor
+@Observable
+public final class PlayerCoordinator {
+    public private(set) var state: PlayerState = .idle
+    public private(set) var currentTime: Double = 0
+    public private(set) var duration: Double = 0
     
-    @Published public private(set) var state: PlayerState = .idle
-    @Published public private(set) var currentTime: Double = 0
-    @Published public private(set) var duration: Double = 0
+    private let engine: any PlaybackEngine
+    private let adProvider: (any AdProvider)?
     
-    private var engine: PlaybackEngine
-    private var adProvider: AdProvider?
-    
-    public init(engine: PlaybackEngine, adProvider: AdProvider? = nil) {
+    public init(
+        engine: any PlaybackEngine,
+        adProvider: (any AdProvider)? = nil
+    ) {
         self.engine = engine
         self.adProvider = adProvider
-        
-        // El coordinator se asigna como delegado de ambos dominios
         self.engine.delegate = self
         self.adProvider?.delegate = self
     }
     
-    // MARK: - Controles de UI
+    // MARK: - Video API
+    
+    public func load(url: URL) async {
+        await engine.load(url: url)
+    }
+    
+    public func unload() {
+        engine.unload()
+        if state != engine.state { state = engine.state }
+        if currentTime != engine.currentTime { currentTime = engine.currentTime }
+        if duration != engine.duration { duration = engine.duration }
+    }
     
     public func play() {
         engine.play()
@@ -41,32 +54,33 @@ public final class PlayerCoordinator: ObservableObject {
     }
     
     public func seek(to time: Double) {
-        print("🧭 [Coordinator] seek(to: \(time)) | state=\(state) | currentTime=\(currentTime) | duration=\(duration)")
         engine.seek(to: time)
     }
 }
 
 // MARK: - PlaybackEngineDelegate
+
 extension PlayerCoordinator: PlaybackEngineDelegate {
     public func engine(_ engine: PlaybackEngine, didChangeState newState: PlayerState) {
         // Ignoramos los cambios de estado del motor base si estamos reproduciendo un anuncio.
         // Esto evita que eventos residuales de buffering del AVPlayer pisen el estado visual.
-        guard state != .playingAd else { return }
-        print("🧭 [Coordinator] didChangeState: \(newState)")
-        self.state = newState
+        guard state != .playingAd, state != newState else { return }
+        state = newState
     }
     
     public func engine(_ engine: PlaybackEngine, didUpdateCurrentTime time: Double) {
-        self.currentTime = time
+        guard currentTime != time else { return }
+        currentTime = time
     }
     
-    public func engine(_ engine: PlaybackEngine, didUpdateDuration duration: Double) {
-        print("🧭 [Coordinator] didUpdateDuration: \(duration)")
-        self.duration = duration
+    public func engine(_ engine: PlaybackEngine, didUpdateDuration newDuration: Double) {
+        guard duration != newDuration else { return }
+        duration = newDuration
     }
 }
 
 // MARK: - AdProviderDelegate
+
 extension PlayerCoordinator: AdProviderDelegate {
     public func adProviderDidRequestContentPause(_ provider: AdProvider) {
         engine.pause()

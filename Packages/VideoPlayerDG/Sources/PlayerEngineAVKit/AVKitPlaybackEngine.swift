@@ -8,8 +8,10 @@
 import AVFoundation
 import PlayerCore
 
-public final class AVKitPlaybackEngine: PlaybackEngine, @unchecked Sendable {
-    public var delegate: PlaybackEngineDelegate?
+@MainActor
+public final class AVKitPlaybackEngine: PlaybackEngine {
+    
+    public weak var delegate: (any PlaybackEngineDelegate)?
     
     public private(set) var state: PlayerState = .idle {
         didSet {
@@ -29,211 +31,193 @@ public final class AVKitPlaybackEngine: PlaybackEngine, @unchecked Sendable {
     }
     
     public let player: AVPlayer
-    private var timeObserver: Any?
-    private var playerKvoTokens: Set<NSKeyValueObservation> = []
-    private var itemKvoTokens: Set<NSKeyValueObservation> = []
-    private var itemEndObserver: NSObjectProtocol?
-    private var isSeeking = false
     
-    public init(player: AVPlayer = AVPlayer()) {
+    private let loader: AVAssetLoader
+    private let observer: AVPlayerObserver
+    private var activeLoadID: UUID?
+    private var activeSeekID: UUID?
+    private var shouldPlayAfterSeek = false
+    private var isPreparing: Bool { activeLoadID != nil }
+    private var isSeeking: Bool { activeSeekID != nil }
+    
+    public init(
+        player: AVPlayer = AVPlayer(),
+        timeUpdateInterval: Double = 0.25
+    ) {
         self.player = player
-        setupPlayerObservers()
-    }
-    
-    deinit {
-        removeObservers()
-    }
-    
-    public func play() {
-        player.play()
-    }
-    
-    public func pause() {
-        player.pause()
-    }
-    
-    public func seek(to time: Double) {
-        let playerActualBefore = player.currentTime().seconds
-        
-        let upperBound = duration > 0 ? duration : time
-        let clampedTime = max(0, min(time, upperBound))
-        let cmTime = CMTime(seconds: clampedTime, preferredTimescale: 600)
-        
-        isSeeking = true
-        currentTime = clampedTime
-        
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let playerActualAfter = self.player.currentTime().seconds
-                if finished {
-                    self.isSeeking = false
-                    if playerActualAfter.isFinite {
-                        self.currentTime = playerActualAfter
-                    }
-                }
-            }
+        self.loader = AVAssetLoader()
+        self.observer = AVPlayerObserver(player: player, timeUpdateInterval: timeUpdateInterval)
+        self.observer.start { [weak self] event in
+            self?.handle(event)
         }
     }
     
-    // MARK: - Carga contenido
+    // MARK: - Carga y liberación
     
     /// Precarga el asset en background y deja el primer fotograma listo en estado .paused.
     public func load(url: URL) async {
-        await MainActor.run {
-            self.removeItemObservers()
-            self.currentTime = 0
-            self.duration = 0
-            self.state = .loading
-        }
-        
-        let asset = AVURLAsset(url: url)
+        let loadID = UUID()
+        activeLoadID = loadID
+        resetPlayerStateForLoad()
         
         do {
-            let isPlayable = try await asset.load(.isPlayable)
+            let loaded = try await loader.load(url: url)
             try Task.checkCancellation()
+            guard activeLoadID == loadID else { return }
             
-            guard isPlayable else {
-                throw URLError(.cannotDecodeContentData)
-            }
-            
-            let assetDuration = try await asset.load(.duration)
-            try Task.checkCancellation()
-
-            
-            let item = AVPlayerItem(asset: asset)
-            
-            await MainActor.run {
-                // TODO: es necesaro volver a preguntar si la tarea no se ha cancelado teniendo en cuenta los Task.CheckCancellation de antes
-                
-                guard !Task.isCancelled else { return }
-                self.player.replaceCurrentItem(with: item)
-                self.setupItemObservers(for: item)
-                if assetDuration.seconds.isFinite && assetDuration.seconds > 0 {
-                    self.duration = assetDuration.seconds
-                }
-            }
+            let item = AVPlayerItem(asset: loaded.asset)
+            duration = loaded.duration
+            player.replaceCurrentItem(with: item)
+            observer.observeItem(item)
         } catch is CancellationError {
-            // Carga cancelada; no emitimos error.
+            if activeLoadID == loadID { unload() }
+        } catch let error as PlayerError {
+            guard activeLoadID == loadID else { return }
+            activeLoadID = nil
+            state = .error(error)
         } catch {
-            await MainActor.run {
-                self.state = .error(message: error.localizedDescription)
-            }
+            guard activeLoadID == loadID else { return }
+            activeLoadID = nil
+            state = .error(.loadFailed(reason: error.localizedDescription))
         }
     }
     
-    /// Libera el item de memoria cuando el reproductor ya no se necesita.
-    //TODO: Preguntar porque englobamos la funcion como mainActory no solo las propiedades escepto player y remove observers
-    @MainActor
+    /// Libera el item y el decodificador hardware. Los observers del player siguen vivos.
     public func unload() {
+        activeLoadID = nil
+        activeSeekID = nil
         player.pause()
-        removeObservers()
-        player.replaceCurrentItem(with: nil)
+        observer.stopObservingItem()
+        if player.currentItem != nil {
+            player.replaceCurrentItem(with: nil)
+        }
         currentTime = 0
         duration = 0
         state = .idle
     }
+    
+    
+    // MARK: - Controles
+     // Cubre también el caso de arrastrar el slider manualmente hasta 17.02s sobre 17.04s
+     public func play() {
+         guard !isPreparing, player.currentItem != nil else { return }
+         if case .error = state { return }
+
+         let isAtEnd = state == .ended || (duration > 0 && currentTime >= duration - 0.05)
+         if isAtEnd {
+             performSeek(to: 0, playWhenDone: true)
+         } else {
+             player.play()
+         }
+     }
+    
+    public func pause() {
+        shouldPlayAfterSeek = false
+        
+        guard !isPreparing, player.currentItem != nil else { return }
+        player.pause()
+    }
+    
+    public func seek(to time: Double) {
+        performSeek(to: time, playWhenDone: false)
+    }
 }
 
-// MARK: - Observers (KVO & Notifications)
+// MARK: - Gestión interna y eventos
 
 private extension AVKitPlaybackEngine {
-    func setupPlayerObservers() {
-        // 1. Observar el estado de reproducción (Play / Pause / Buffering)
-        let controlToken = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            let status = player.timeControlStatus
-            Task { @MainActor in
-                guard let self else { return }
+    func resetPlayerStateForLoad() {
+        activeSeekID = nil
+        player.pause()
+        observer.stopObservingItem()
+        if player.currentItem != nil {
+            player.replaceCurrentItem(with: nil)
+        }
+        currentTime = 0
+        duration = 0
+        state = .loading
+    }
+
+    func performSeek(to time: Double, playWhenDone: Bool) {
+        guard time.isFinite, !isPreparing, player.currentItem != nil else { return }
+
+        let upperBound = duration > 0 ? duration : max(time, 0)
+        let clampedTime = max(0, min(time, upperBound))
+        let reachesEnd = duration > 0 && clampedTime >= duration
+        
+        let target = CMTime(seconds: clampedTime, preferredTimescale: 600)
+        let seekID = UUID()
+        activeSeekID = seekID
+        shouldPlayAfterSeek = playWhenDone
+        currentTime = clampedTime
+        
+        if reachesEnd && !playWhenDone {
+            state = .ended
+            player.pause()
+        } else if state == .ended {
+            state = .paused
+        }
+
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSeekID == seekID else { return }
+                self.activeSeekID = nil
+
+                if !reachesEnd {
+                    let actual = self.player.currentTime().seconds
+                    if actual.isFinite {
+                        self.currentTime = actual
+                    }
+                }
                 
-                switch status {
-                case .playing:
-                    self.state = .playing
-                case .paused:
-                    if self.player.currentItem != nil && self.state != .ended {
-                        self.state = .paused
-                    }
-                case .waitingToPlayAtSpecifiedRate:
-                    self.state = .loading
-                @unknown default:
-                    break
+                let shouldPlay = self.shouldPlayAfterSeek
+                self.shouldPlayAfterSeek = false
+                if shouldPlay {
+                    self.player.play()
                 }
             }
         }
-        
-        playerKvoTokens.insert(controlToken)
-        
-        // 2. Observador de tiempo (cada medio segundo)
-        // TODO: prguntar por si el intervalo es mejor cada 0.5 o 0.25
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            guard let self, !self.isSeeking else { return }
-            let seconds = time.seconds
-            if seconds.isFinite {
-                self.currentTime = seconds
-            }
+    }
+
+    func handle(_ event: AVPlayerEvent) {
+        switch event {
+        case .timeControlChanged(let status):
+            handleTimeControl(status)
+        case .timeUpdated(let seconds):
+            guard !isSeeking else { return }
+            currentTime = seconds
+        case .durationUpdated(let seconds):
+            duration = seconds
+        case .itemReady:
+            guard isPreparing else { return }
+            activeLoadID = nil
+            state = .paused
+        case .itemEnded:
+            if duration > 0 { currentTime = duration }
+            state = .ended
+        case .itemFailed(let reason):
+            let error: PlayerError = isPreparing
+                ? .loadFailed(reason: reason)
+                : .playbackFailed(reason: reason)
+            activeLoadID = nil
+            state = .error(error)
         }
     }
-    
-    func setupItemObservers(for item: AVPlayerItem) {
-        // Observar errores o si el item está listo
-        let statusToken = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            let status = item.status
-            let errorMsg = item.error?.localizedDescription ?? "Error desconocido al cargar AVPlayerItem"
-            
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch status {
-                case .readyToPlay:
-                    if self.state == .loading {
-                        self.state = .paused
-                    }
-                case .failed:
-                    self.state = .error(message: errorMsg)
-                case .unknown:
-                    break
-                @unknown default:
-                    break
-                }
-            }
-        }
-        itemKvoTokens.insert(statusToken)
-        
-        // Observar la duración del video (no está disponible instantáneamente)
-        let durationToken = item.observe(\.duration, options: [.new]) { [weak self] item, _ in
-            let seconds = item.duration.seconds
-            guard seconds.isFinite && seconds > 0 else { return }
-            Task { @MainActor [weak self] in
-                self?.duration = seconds
-            }
-        }
-        itemKvoTokens.insert(durationToken)
-        
-        // Observar cuando el video termina
-        itemEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            self?.state = .ended
-        }
-    }
-    
-    // TODO: entender mejor porque tenemos remove Item Observer y remove Observer
-    
-    func removeItemObservers() {
-        itemKvoTokens.removeAll()
-        if let itemEndObserver {
-            NotificationCenter.default.removeObserver(itemEndObserver)
-            self.itemEndObserver = nil
-        }
-    }
-    
-    func removeObservers() {
-        removeItemObservers()
-        playerKvoTokens.removeAll()
-        if let timeObserver {
-            player.removeTimeObserver(timeObserver)
-            self.timeObserver = nil
+
+    func handleTimeControl(_ status: AVPlayer.TimeControlStatus) {
+        guard !isPreparing, player.currentItem != nil else { return }
+        if case .error = state { return }
+
+        switch status {
+        case .playing:
+            state = .playing
+        case .paused:
+            if state != .ended { state = .paused }
+        case .waitingToPlayAtSpecifiedRate:
+            guard !isSeeking else { return }
+            state = .loading
+        @unknown default:
+            break
         }
     }
 }

@@ -27,7 +27,7 @@ struct ContentView: View {
 
 private struct SinglePlayerTestView: View {
     let player: AVPlayer
-    @ObservedObject var coordinator: PlayerCoordinator
+    @State var coordinator: PlayerCoordinator
     @State private var isDraggingSlider = false
     @State private var dragTime: Double = 0
     
