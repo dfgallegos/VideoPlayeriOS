@@ -37,6 +37,7 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     private var activeLoadID: UUID?
     private var activeSeekID: UUID?
     private var shouldPlayAfterSeek = false
+    
     private var isPreparing: Bool { activeLoadID != nil }
     private var isSeeking: Bool { activeSeekID != nil }
     
@@ -48,13 +49,11 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
         self.loader = AVAssetLoader()
         self.observer = AVPlayerObserver(player: player, timeUpdateInterval: timeUpdateInterval)
         self.observer.start { [weak self] event in
-            self?.handle(event)
+            self?.handlePlaybackEvent(event)
         }
     }
     
-    // MARK: - Carga y liberación
-    
-    /// Precarga el asset en background y deja el primer fotograma listo en estado .paused.
+    /// Loads the asset in the background and sets the first frame to the .paused state.
     public func load(url: URL) async {
         let loadID = UUID()
         activeLoadID = loadID
@@ -82,7 +81,7 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
         }
     }
     
-    /// Libera el item y el decodificador hardware. Los observers del player siguen vivos.
+    /// Releases the active `AVPlayerItem` and resets the engine to ``PlayerState/idle``.
     public func unload() {
         activeLoadID = nil
         activeSeekID = nil
@@ -97,27 +96,34 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     }
     
     
-    // MARK: - Controles
-     // Cubre también el caso de arrastrar el slider manualmente hasta 17.02s sobre 17.04s
-     public func play() {
-         guard !isPreparing, player.currentItem != nil else { return }
-         if case .error = state { return }
-
-         let isAtEnd = state == .ended || (duration > 0 && currentTime >= duration - 0.05)
-         if isAtEnd {
-             performSeek(to: 0, playWhenDone: true)
-         } else {
-             player.play()
-         }
-     }
+    // MARK: - Playback Controls
     
-    public func pause() {
-        shouldPlayAfterSeek = false
+    /// Starts or resumes playback of the current media item.
+    ///
+    /// Restarts from the beginning if playback has reached the end.
+    /// Has no effect while loading, when no item is loaded, or in an error state
+    public func play() {
+        guard canControlPlayback, !isInErrorState else { return }
         
-        guard !isPreparing, player.currentItem != nil else { return }
+        if shouldRestartFromBeginning {
+            performSeek(to: 0, playWhenDone: true)
+        } else {
+            player.play()
+        }
+    }
+    
+    /// Pauses playback and cancels any pending resume request.
+    public func pause() {
+        // Clear pending restart intent before checking system so an in-flight restart seek cannot auto-play
+        shouldPlayAfterSeek = false
+        guard canControlPlayback else { return }
         player.pause()
     }
     
+    /// Moves playback to the specified time.
+    ///
+    /// - Parameter time: The target playback position, in seconds. Values outside
+    ///   the valid range are clamped to `0...duration`.
     public func seek(to time: Double) {
         performSeek(to: time, playWhenDone: false)
     }
@@ -146,7 +152,9 @@ private extension AVKitPlaybackEngine {
     /// Indicates whether `AVPlayer` is waiting specifically due to media buffering.
     var isWaitingForBuffer: Bool {
         guard let reason = player.reasonForWaitingToPlay else { return false }
+        return reason == .toMinimizeStalls || reason == .evaluatingBufferingRate
     }
+    
     func resetPlayerStateForLoad() {
         activeSeekID = nil
         player.pause()
@@ -159,14 +167,27 @@ private extension AVKitPlaybackEngine {
         state = .loading
     }
 
+    /// Seeks to a clamped position while suppressing stale time updates until completion.
+    ///
+    /// - Parameters:
+    ///   - time: The desired target position, in seconds.
+    ///   - playWhenDone: Whether playback should start automatically once the seek completes.
     func performSeek(to time: Double, playWhenDone: Bool) {
-        guard time.isFinite, !isPreparing, player.currentItem != nil else { return }
+        guard time.isFinite, canControlPlayback else { return }
 
-        let upperBound = duration > 0 ? duration : max(time, 0)
-        let clampedTime = max(0, min(time, upperBound))
+        let clampedTime = clampedSeekTime(for: time)
         let reachesEnd = duration > 0 && clampedTime >= duration
         
-        let target = CMTime(seconds: clampedTime, preferredTimescale: 600)
+        // Avoid redundant seeks when playback has already reached at the end
+        if state == .ended && reachesEnd && !playWhenDone {
+            return
+        }
+        
+        let target = CMTime(
+            seconds: clampedTime,
+            preferredTimescale: AVKitPlaybackConstants.preferredTimescale
+        )
+        
         let seekID = UUID()
         activeSeekID = seekID
         shouldPlayAfterSeek = playWhenDone
@@ -195,6 +216,9 @@ private extension AVKitPlaybackEngine {
                 self.shouldPlayAfterSeek = false
                 if shouldPlay {
                     self.player.play()
+                } else {
+                    // Resynchronize state in case AVPlayer remained waiting for buffer after the seek
+                    self.handleTimeControl(self.player.timeControlStatus)
                 }
             }
         }
@@ -209,7 +233,10 @@ private extension AVKitPlaybackEngine {
         return max(0, min(time, upperBound))
     }
 
-    func handle(_ event: AVPlayerEvent) {
+    /// Processes a single event emitted by ``AVPlayerObserver`` and updates engine state.
+    ///
+    /// - Parameter event: The typed playback event delivered on the main actor.
+    func handlePlaybackEvent(_ event: AVPlayerEvent) {
         switch event {
         case .timeControlChanged(let status):
             handleTimeControl(status)
@@ -226,11 +253,7 @@ private extension AVKitPlaybackEngine {
             if duration > 0 { currentTime = duration }
             state = .ended
         case .itemFailed(let reason):
-            let error: PlayerError = isPreparing
-                ? .loadFailed(reason: reason)
-                : .playbackFailed(reason: reason)
-            activeLoadID = nil
-            state = .error(error)
+            handleFailure(reason: reason)
         }
     }
     
@@ -250,6 +273,10 @@ private extension AVKitPlaybackEngine {
         player.pause()
         state = .error(error)
     }
+
+    /// Translates `AVPlayer.timeControlStatus` into a ``PlayerState`` transition.
+    ///
+    /// - Parameter status: The current time control status reported by `AVPlayer`.
     func handleTimeControl(_ status: AVPlayer.TimeControlStatus) {
         guard !isPreparing, player.currentItem != nil else { return }
         if case .error = state { return }
@@ -260,7 +287,8 @@ private extension AVKitPlaybackEngine {
         case .paused:
             if state != .ended { state = .paused }
         case .waitingToPlayAtSpecifiedRate:
-            guard !isSeeking else { return }
+            // Suppress transient waits during seeks or non-buffering states.
+            guard !isSeeking, isWaitingForBuffer else { return }
             state = .loading
         @unknown default:
             break
