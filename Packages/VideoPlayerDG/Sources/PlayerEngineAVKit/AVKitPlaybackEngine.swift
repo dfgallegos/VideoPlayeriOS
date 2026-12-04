@@ -123,9 +123,30 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     }
 }
 
-// MARK: - Gestión interna y eventos
+// MARK: - Internal Management and Events
 
 private extension AVKitPlaybackEngine {
+    
+    /// Indicates whether an item is loaded and ready to receive playback commands.
+    var canControlPlayback: Bool {
+        !isPreparing && player.currentItem != nil
+    }
+    
+    /// Indicates whether the engine is currently in an unrecoverable error state.
+    var isInErrorState: Bool {
+        if case .error = state { return true }
+        return false
+    }
+    
+    /// Indicates whether `play()` should restart from `0` instead of resuming at the current time.
+    var shouldRestartFromBeginning: Bool {
+        state == .ended || (duration > 0 && currentTime >= duration - AVKitPlaybackConstants.endOfPlaybackThreshold)
+    }
+    
+    /// Indicates whether `AVPlayer` is waiting specifically due to media buffering.
+    var isWaitingForBuffer: Bool {
+        guard let reason = player.reasonForWaitingToPlay else { return false }
+    }
     func resetPlayerStateForLoad() {
         activeSeekID = nil
         player.pause()
@@ -178,6 +199,15 @@ private extension AVKitPlaybackEngine {
             }
         }
     }
+    
+    /// Clamps a requested seek target to the valid `0...duration` range.
+    ///
+    /// - Parameter time: The requested playback position, in seconds.
+    /// - Returns: A position clamped within `0...duration` (or `max(0, time)` if duration is unknown).
+    func clampedSeekTime(for time: Double) -> Double {
+        let upperBound = duration > 0 ? duration : max(time, 0)
+        return max(0, min(time, upperBound))
+    }
 
     func handle(_ event: AVPlayerEvent) {
         switch event {
@@ -203,7 +233,23 @@ private extension AVKitPlaybackEngine {
             state = .error(error)
         }
     }
+    
+    /// Transitions the engine into an error state once, ignoring duplicate failure callbacks.
+    ///
+    /// - Parameter reason: A description of the underlying failure.
+    func handleFailure(reason: String) {
+        guard !isInErrorState else { return }
 
+        let error: PlayerError = isPreparing
+            ? .loadFailed(reason: reason)
+            : .playbackFailed(reason: reason)
+
+        activeLoadID = nil
+        activeSeekID = nil
+        shouldPlayAfterSeek = false
+        player.pause()
+        state = .error(error)
+    }
     func handleTimeControl(_ status: AVPlayer.TimeControlStatus) {
         guard !isPreparing, player.currentItem != nil else { return }
         if case .error = state { return }
