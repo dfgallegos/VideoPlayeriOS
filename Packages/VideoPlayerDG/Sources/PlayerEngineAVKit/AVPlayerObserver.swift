@@ -7,21 +7,27 @@
 
 import AVFoundation
 
+/// Typed playback events emitted by ``AVPlayerObserver`` on the main actor.
 enum AVPlayerEvent: Sendable {
+    /// Reported when `AVPlayer.timeControlStatus` changes.
     case timeControlChanged(AVPlayer.TimeControlStatus)
+    /// Reported periodically as playback advances, in seconds.
     case timeUpdated(Double)
+    /// Reported when the active item exposes a valid finite duration, in seconds.
     case durationUpdated(Double)
+    /// Reported when the active `AVPlayerItem` transitions to `.readyToPlay`.
     case itemReady
-    case itemFailed(String)
+    /// Reported when the active `AVPlayerItem` fails to load or play to end.
+    case itemFailed(String?)
+    /// Reported when the active `AVPlayerItem` finishes playing to the end.
     case itemEnded
 }
 
-/// Encapsula KVO, observador periódico y notificaciones de AVFoundation.
-/// Emite todos los eventos en `@MainActor` y libera los tokens en `deinit`.
+/// Bridges `AVFoundation` KVO, periodic time observation, and notifications into typed main-actor events.
 ///
-/// Invariante de `@unchecked Sendable`:
-/// - Toda configuración y disparo de `handlers` ocurre en `@MainActor`.
-/// - `deinit` solo se ejecuta cuando ya no existe ninguna otra referencia viva.
+/// - Concurrency invariant (`@unchecked Sendable`):
+///   - All setup, observer registration, and `onEvent` invocations happen exclusively on `@MainActor`.
+///   - `deinit` executes only after the last strong reference is released, with no concurrent access.
 final class AVPlayerObserver: @unchecked Sendable {
     private let player: AVPlayer
     private let timeUpdateInterval: Double
@@ -32,9 +38,18 @@ final class AVPlayerObserver: @unchecked Sendable {
     private var itemKvoTokens: [NSKeyValueObservation] = []
     private var itemNotifications: [NSObjectProtocol] = []
     
-    init(player: AVPlayer, timeUpdateInterval: Double = 0.25) {
+    /// Creates an observer bound to the specified `AVPlayer`.
+    ///
+    /// - Parameters:
+    ///   - player: The player instance to observe.
+    ///   - timeUpdateInterval: The requested interval, in seconds, for periodic time updates.
+    ///
+    init(
+        player: AVPlayer,
+        timeUpdateInterval: Double = AVKitPlaybackConstants.defaultTimeUpdateInterval
+    ) {
         self.player = player
-        self.timeUpdateInterval = max(0.05, timeUpdateInterval)
+        self.timeUpdateInterval = max(AVKitPlaybackConstants.minimumTimeUpdateInterval, timeUpdateInterval)
     }
     
     deinit {
@@ -50,15 +65,21 @@ final class AVPlayerObserver: @unchecked Sendable {
         }
     }
     
-    // MARK: - Observation player
+    // MARK: - Player Observation
     
+    /// Starts observing player events for the lifetime of the observer.
+    ///
+    /// Calling this method more than once has no effect; the original event handler
+    /// and observer tokens remain intact.
+    ///
+    /// - Parameter onEvent: A closure invoked on `@MainActor` whenever a playback event occurs.
     @MainActor
     func start(onEvent: @escaping @MainActor @Sendable (AVPlayerEvent) -> Void) {
         self.onEvent = onEvent
         guard playerKvoTokens.isEmpty else { return }
 
         let controlToken = player.observe(\.timeControlStatus, options: .new) { [weak self] _,_ in
-            // No sabemos si el evento timeControlStatus viene en hilo principal, por lo que necesitamos saltar a el obligatoriamente
+            // KVO may fire off the main thread so we need to hop explicitly to MainActor.
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.onEvent?(.timeControlChanged(self.player.timeControlStatus))
@@ -69,17 +90,22 @@ final class AVPlayerObserver: @unchecked Sendable {
         
         let interval = CMTime(seconds: timeUpdateInterval, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            // Evento en la queue main, no hace falta el Task, por lo que con assumeIsolated le dices al compilador que ya estas en el hilo principal
             let seconds = time.seconds
             guard seconds.isFinite else { return }
+            // Guaranteed to execute on the main queue via `queue: .main`.
             MainActor.assumeIsolated {
                 self?.onEvent?(.timeUpdated(seconds))
             }
         }
     }
     
-    // MARK: - Observación del ítem actual (se recrea en cada load / se limpia en unload)
+    // MARK: - Item Observation
     
+    /// Starts observing lifecycle events for the given `AVPlayerItem`.
+    ///
+    /// Any observers attached to a previously observed item are removed first.
+    ///
+    /// - Parameter item: The active `AVPlayerItem` attached to `player`.
     @MainActor
     func observeItem(_ item: AVPlayerItem) {
         stopObservingItem()
@@ -87,7 +113,7 @@ final class AVPlayerObserver: @unchecked Sendable {
         
         let statusToken = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let status = observedItem.status
-            let reason = observedItem.error?.localizedDescription ?? "AVPlayerItem failed"
+            let reason = observedItem.error?.localizedDescription
             
             Task { @MainActor [weak self] in
                 guard let self, self.isCurrentItem(itemID) else { return }
@@ -144,6 +170,7 @@ final class AVPlayerObserver: @unchecked Sendable {
         itemNotifications.append(failToken)
     }
     
+    /// Removes all KVO tokens and notifications attached to the current `AVPlayerItem`.
     @MainActor
     func stopObservingItem() {
         itemKvoTokens.removeAll()
@@ -153,6 +180,12 @@ final class AVPlayerObserver: @unchecked Sendable {
         itemNotifications.removeAll()
     }
     
+    // MARK: - Private Helpers
+    
+    /// Verifies that the item identified by `itemID` is still the player's active item.
+    ///
+    /// - Parameter itemID: The `ObjectIdentifier` captured when item observation began.
+    /// - Returns: `true` if `player.currentItem` still matches `itemID`; otherwise `false`.
     @MainActor
     private func isCurrentItem(_ itemID: ObjectIdentifier) -> Bool {
         guard let current = player.currentItem else { return false }

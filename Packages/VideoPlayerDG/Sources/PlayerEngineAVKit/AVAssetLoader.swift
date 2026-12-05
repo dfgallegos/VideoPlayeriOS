@@ -8,23 +8,41 @@
 import AVFoundation
 import PlayerCore
 
+/// A media asset whose playable status and duration have been preloaded off the main actor.
 struct LoadedAsset {
     let asset: AVURLAsset
     let duration: Double
 }
 
-struct AVAssetLoader: Sendable {
+/// An internal abstraction for preloading media assets asynchronously.
+///
+/// Enables deterministic test doubles and future custom asset resolvers
+/// without coupling ``AVKitPlaybackEngine`` to a concrete loader.
+protocol AVAssetLoading: Sendable {
+    /// Preloads metadata for the media resource at the specified URL.
+    ///
+    /// - Parameter url: The local or remote URL of the media resource.
+    /// - Returns: A ``LoadedAsset`` containing the verified `AVURLAsset` and its duration.
+    /// - Throws: ``PlayerError/notPlayable``, `CancellationError`, or an underlying loading error.
+    func load(url: URL) async throws -> LoadedAsset
+}
 
-    /// @Concurrent fuerza a que el método load se ejecute en un hilo de fondo, aunque se llame desde un @MainActor
-    /// -> sending LoadedAsset dice: cree el objeto LoadedAsset en un hilo de fondo y te lo entrego a ti @MainActor (hilo principal), y no lo vuelvo a tocar. Así puedo enviar
-    /// un objeto entre dos contextos con seguridad (hilo fondo, hilo principal)
+/// Preloads `isPlayable` and `duration` off the main actor using `AVURLAsset`.
+struct AVAssetLoader: AVAssetLoading {
+    
+    /// Preloads the media resource at the specified URL on the global concurrent executor.
+    ///
+    /// - Parameter url: The local or remote URL of the media resource.
+    /// - Returns: A ``LoadedAsset`` ready to be attached to an `AVPlayerItem`.
+    /// - Throws: ``PlayerError/notPlayable`` if the asset is not playable,
+    ///   `CancellationError` if cancelled, or an `AVFoundation` loading error.
     @concurrent
-    func load(url: URL) async throws -> sending LoadedAsset {
+    func load(url: URL) async throws -> LoadedAsset {
         let asset = AVURLAsset(url: url)
 
         let (isPlayable, assetDuration) = try await asset.load(.isPlayable, .duration)
-        // Comprobamos que la tarea no se cancelo mientras el sistema leia el archivo
-        // por ejemplo, si el usuario hizo scroll rápido en una lista de texto + video
+        // We check that the task wasn't canceled while the system was reading the file
+        // for example, if the user scrolled quickly through a list of text and video
         try Task.checkCancellation()
 
         guard isPlayable else {

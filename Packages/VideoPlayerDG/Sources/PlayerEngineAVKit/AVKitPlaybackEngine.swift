@@ -32,7 +32,7 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     
     public let player: AVPlayer
     
-    private let loader: AVAssetLoader
+    private let loader: any AVAssetLoading
     private let observer: AVPlayerObserver
     private var activeLoadID: UUID?
     private var activeSeekID: UUID?
@@ -41,23 +41,61 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     private var isPreparing: Bool { activeLoadID != nil }
     private var isSeeking: Bool { activeSeekID != nil }
     
-    public init(
+    /// Creates a playback engine backed by an `AVPlayer`.
+    ///
+    /// - Parameters:
+    ///   - player: The underlying `AVPlayer` instance to manage. Defaults to a new `AVPlayer`.
+    ///   - timeUpdateInterval: The interval, in seconds, between periodic time updates.
+    public convenience init(
         player: AVPlayer = AVPlayer(),
-        timeUpdateInterval: Double = 0.25
+        timeUpdateInterval: Double? = nil
+    ) {
+        self.init(
+            player: player,
+            timeUpdateInterval: timeUpdateInterval ?? AVKitPlaybackConstants.defaultTimeUpdateInterval,
+            loader: AVAssetLoader()
+        )
+    }
+    
+    /// Creates a playback engine with a custom asset loader for dependency injection and testing.
+    ///
+    /// - Parameters:
+    ///   - player: The underlying `AVPlayer` instance to manage.
+    ///   - timeUpdateInterval: The interval, in seconds, between periodic time updates.
+    ///   - loader: The loader responsible for preloading media metadata.
+    init(
+        player: AVPlayer = AVPlayer(),
+        timeUpdateInterval: Double = AVKitPlaybackConstants.defaultTimeUpdateInterval,
+        loader: any AVAssetLoading
     ) {
         self.player = player
-        self.loader = AVAssetLoader()
+        self.loader = loader
         self.observer = AVPlayerObserver(player: player, timeUpdateInterval: timeUpdateInterval)
         self.observer.start { [weak self] event in
             self?.handlePlaybackEvent(event)
         }
     }
     
-    /// Loads the asset in the background and sets the first frame to the .paused state.
+    // MARK: - Media Lifecycle
+    
+    /// Loads the media at the given URL, replacing the current item.
+    ///
+    /// The state changes to ``PlayerState/loading`` right away. This method
+    /// returns as soon as the item is attached to the player, which is before it
+    /// can play. When the item can play, ``state`` changes to
+    /// ``PlayerState/paused``.
+    ///
+    /// This method does not throw. If loading fails, ``state`` becomes
+    /// ``PlayerState/error(_:)``.
+    ///
+    /// - Important: ``play()``, ``pause()`` and ``seek(to:)`` are ignored while
+    ///   ``state`` is ``PlayerState/loading``. Wait for it to change first.
+    ///
+    /// - Parameter url: The URL of the media to load.
     public func load(url: URL) async {
         let loadID = UUID()
         activeLoadID = loadID
-        resetPlayerStateForLoad()
+        teardownCurrentItem()
         
         do {
             let loaded = try await loader.load(url: url)
@@ -84,14 +122,7 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
     /// Releases the active `AVPlayerItem` and resets the engine to ``PlayerState/idle``.
     public func unload() {
         activeLoadID = nil
-        activeSeekID = nil
-        player.pause()
-        observer.stopObservingItem()
-        if player.currentItem != nil {
-            player.replaceCurrentItem(with: nil)
-        }
-        currentTime = 0
-        duration = 0
+        teardownCurrentItem()
         state = .idle
     }
     
@@ -155,8 +186,10 @@ private extension AVKitPlaybackEngine {
         return reason == .toMinimizeStalls || reason == .evaluatingBufferingRate
     }
     
-    func resetPlayerStateForLoad() {
+    /// Detaches the active media item and clears current seek and timeline state.
+    func teardownCurrentItem() {
         activeSeekID = nil
+        shouldPlayAfterSeek = false
         player.pause()
         observer.stopObservingItem()
         if player.currentItem != nil {
@@ -164,7 +197,6 @@ private extension AVKitPlaybackEngine {
         }
         currentTime = 0
         duration = 0
-        state = .loading
     }
 
     /// Seeks to a clamped position while suppressing stale time updates until completion.
@@ -260,7 +292,7 @@ private extension AVKitPlaybackEngine {
     /// Transitions the engine into an error state once, ignoring duplicate failure callbacks.
     ///
     /// - Parameter reason: A description of the underlying failure.
-    func handleFailure(reason: String) {
+    func handleFailure(reason: String?) {
         guard !isInErrorState else { return }
 
         let error: PlayerError = isPreparing

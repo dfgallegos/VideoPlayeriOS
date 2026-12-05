@@ -7,10 +7,14 @@
 
 import Foundation
 
+/// Errors that can occur while loading or playing media.
 public enum PlayerError: Error, Equatable, Sendable {
+    /// The media asset cannot be played by the underlying engine.
     case notPlayable
-    case loadFailed(reason: String)
-    case playbackFailed(reason: String)
+    /// Loading the media resource failed.
+    case loadFailed(reason: String?)
+    /// An error occurred during active playback.
+    case playbackFailed(reason: String?)
 }
 
 public enum PlayerState: Equatable, Sendable {
