@@ -5,7 +5,8 @@
 //  Created by Dario Gallegos Quishpe(UST,ES) on 1/10/26.
 //
 
-import XCTest
+import Foundation
+import Testing
 import UIKit
 import PlayerCore
 import AdsCore
@@ -13,17 +14,42 @@ import AdsCore
 
 // MARK: - 1. Mocks
 
-final class MockPlaybackEngine: PlaybackEngine {
-    weak var delegate: PlaybackEngineDelegate?
+@MainActor
+private final class MockPlaybackEngine: PlaybackEngine {
+    weak var delegate: (any PlaybackEngineDelegate)?
     
     var state: PlayerState = .idle
     var currentTime: Double = 0
     var duration: Double = 0
-    
+    var isMuted: Bool = false {
+        didSet { isMutedSetCount += 1 }
+    }
+
     // Contadores para verificar que el Coordinator llama a estos métodos
+    private(set) var loadedURLs: [URL] = []
+    private(set) var unloadCallCount = 0
     private(set) var playCallCount = 0
     private(set) var pauseCallCount = 0
     private(set) var seekCallCount = 0
+    private(set) var isMutedSetCount = 0
+    
+    func load(url: URL) async {
+        loadedURLs.append(url)
+        duration = 17.0
+        state = .paused
+        delegate?.engine(self, didUpdateDuration: duration)
+        delegate?.engine(self, didChangeState: .paused)
+    }
+    
+    func unload() {
+        unloadCallCount += 1
+        currentTime = 0
+        duration = 0
+        state = .idle
+        delegate?.engine(self, didUpdateCurrentTime: 0)
+        delegate?.engine(self, didUpdateDuration: 0)
+        delegate?.engine(self, didChangeState: .idle)
+    }
     
     func play() {
         playCallCount += 1
@@ -39,11 +65,14 @@ final class MockPlaybackEngine: PlaybackEngine {
     
     func seek(to time: Double) {
         seekCallCount += 1
+        currentTime = time
+        delegate?.engine(self, didUpdateCurrentTime: time)
     }
 }
 
-final class MockAdProvider: AdProvider {
-    weak var delegate: AdProviderDelegate?
+@MainActor
+private final class MockAdProvider: AdProvider {
+    weak var delegate: (any AdProviderDelegate)?
     
     private(set) var requestAdsCallCount = 0
     private(set) var destroyCallCount = 0
@@ -62,80 +91,120 @@ final class MockAdProvider: AdProvider {
 
 // MARK: - 2. Tests
 
-final class PlayerCoordinatorTests: XCTestCase {
-    var engine: MockPlaybackEngine!
-    var adProvider: MockAdProvider!
+@MainActor
+final class PlayerCoordinatorTests {
+    private let engine = MockPlaybackEngine()
+    private let adProvider = MockAdProvider()
+    private let sut: PlayerCoordinator
     
-    // El SUT (System Under Test)
-    var sut: PlayerCoordinator!
-    
-    override func setUp() {
-        super.setUp()
-        engine = MockPlaybackEngine()
-        adProvider = MockAdProvider()
-        sut = PlayerCoordinator(engine: engine, adProvider: adProvider)
+    init() {
+        self.sut = PlayerCoordinator(engine: engine, adProvider: adProvider)
     }
     
-    override func tearDown() {
-        engine = nil
-        adProvider = nil
-        sut = nil
-        super.tearDown()
+    @Test
+    func initialStateIsIdle() {
+        #expect(sut.state == .idle)
+        #expect(sut.isMuted == false)
     }
     
-    func testInitialStateIsIdle() {
-        XCTAssertEqual(sut.state, .idle)
-    }
-    
-    func testWhenEnginePlaysCoordinatorStateUpdatesToPlaying() {
-        // Al simular que el motor empieza a reproducir...
+    @Test
+    func whenEnginePlays_coordinatorStateUpdatesToPlaying() {
         engine.play()
-        
-        // ...el Coordinator debe haber escuchado el cambio y actualizado su propio estado.
-        XCTAssertEqual(sut.state, .playing)
+        #expect(sut.state == .playing)
     }
     
-    func testWhenAdProviderRequestsPauseEnginePausesAndStateIsPlayingAd() {
-        // 1. Empezamos reproduciendo contenido
+    @Test
+    func whenAdProviderRequestsPause_enginePausesAndStateIsPlayingAd() {
         engine.play()
-        XCTAssertEqual(sut.state, .playing)
+        #expect(sut.state == .playing)
         
-        // 2. Simulamos que el proveedor de Ads avisa: "Entra un anuncio, pausa el video"
         adProvider.delegate?.adProviderDidRequestContentPause(adProvider)
         
-        // 3. Verificamos que el Coordinator pausó el motor de video real
-        XCTAssertEqual(engine.pauseCallCount, 1)
-        
-        // 4. Verificamos que el estado publicado ahora es el de publicidad
-        XCTAssertEqual(sut.state, .playingAd)
+        #expect(engine.pauseCallCount == 1)
+        #expect(sut.state == .playingAd)
     }
     
-    func testWhenAdProviderRequestsResumeEnginePlaysAndStateReturnsToPlaying() {
-        // 1. Simulamos que estábamos viendo un anuncio
+    @Test
+    func whenAdProviderRequestsResume_enginePlaysAndStateReturnsToPlaying() {
         adProvider.delegate?.adProviderDidRequestContentPause(adProvider)
-        XCTAssertEqual(sut.state, .playingAd)
+        #expect(sut.state == .playingAd)
         
-        // 2. El anuncio termina y pide reanudar
         adProvider.delegate?.adProviderDidRequestContentResume(adProvider)
         
-        // 3. El motor debe recibir la orden de play y el estado vuelve a .playing
-        XCTAssertEqual(engine.playCallCount, 1)
-        XCTAssertEqual(sut.state, .playing)
+        #expect(engine.playCallCount == 1)
+        #expect(sut.state == .playing)
     }
-    
-    func testWhenAdFailsEngineAutomaticallyResumesAndStateReturnsToPlaying() {
-        // 1. Arrange: Simulamos que estamos en medio de un anuncio
+        
+    @Test
+    func whenAdFails_engineAutomaticallyResumesAndStateReturnsToPlaying() {
         engine.play()
         adProvider.delegate?.adProviderDidRequestContentPause(adProvider)
-        XCTAssertEqual(sut.state, .playingAd)
+        #expect(sut.state == .playingAd)
         
-        // 2. El proveedor de anuncios dispara un error.
         adProvider.delegate?.adProvider(adProvider, didFailWithError: URLError(.notConnectedToInternet))
-       
-        // 3. Assert: Verifica que el Coordinator ha enviado la orden de 'play()' al motor de video para rescatarlo.
-        XCTAssertEqual(engine.playCallCount, 2)
-                
-        // 4. Assert: Verifica que el estado público del Coordinator ha vuelto a la normalidad.
-        XCTAssertEqual(sut.state, .playing)
+        
+        #expect(engine.playCallCount == 2)
+        #expect(sut.state == .playing)
+        
+    }
+    
+    @Test
+    func loadSeekAndUnload_updateAndResetState() async {
+        let url = URL(fileURLWithPath: "/tmp/card.mp4")
+        
+        await sut.load(url: url)
+        #expect(engine.loadedURLs == [url])
+        #expect(sut.state == .paused)
+        #expect(sut.duration == 17.0)
+        
+        sut.seek(to: 5.0)
+        #expect(engine.seekCallCount == 1)
+        #expect(sut.currentTime == 5.0)
+        
+        sut.unload()
+        #expect(engine.unloadCallCount == 1)
+        #expect(sut.state == .idle)
+        #expect(sut.currentTime == 0)
+        #expect(sut.duration == 0)
+    }
+    
+    @Test
+    func isMuted_initializesFromEngineAndForwardsOnlyChanges() {
+        let mutedEngine = MockPlaybackEngine()
+        mutedEngine.isMuted = true
+        let coordinator = PlayerCoordinator(engine: mutedEngine)
+        
+        #expect(coordinator.isMuted == true)
+        
+        // Setting the same value should not touch the engine again.
+        let countBefore = mutedEngine.isMutedSetCount
+        coordinator.isMuted = true
+        #expect(mutedEngine.isMutedSetCount == countBefore)
+        
+        coordinator.isMuted = false
+        #expect(mutedEngine.isMuted == false)
+        #expect(mutedEngine.isMutedSetCount == countBefore + 1)
+    }
+    
+    @Test
+    func coordinatorAndDependencies_deallocateWithoutRetainCycles() {
+        weak var weakCoordinator: PlayerCoordinator?
+        weak var weakEngine: MockPlaybackEngine?
+        weak var weakAdProvider: MockAdProvider?
+        
+        do {
+            let localEngine = MockPlaybackEngine()
+            let localAdProvider = MockAdProvider()
+            let localCoordinator = PlayerCoordinator(engine: localEngine, adProvider: localAdProvider)
+            
+            weakEngine = localEngine
+            weakAdProvider = localAdProvider
+            weakCoordinator = localCoordinator
+            localCoordinator.play()
+        }
+        
+        #expect(weakCoordinator == nil)
+        #expect(weakEngine == nil)
+        #expect(weakAdProvider == nil)
     }
 }
