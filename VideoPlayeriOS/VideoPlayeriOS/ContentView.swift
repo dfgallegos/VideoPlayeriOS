@@ -27,9 +27,7 @@ struct ContentView: View {
 
 private struct SinglePlayerTestView: View {
     let player: AVPlayer
-    @State var coordinator: PlayerCoordinator
-    @State private var isDraggingSlider = false
-    @State private var dragTime: Double = 0
+    let coordinator: PlayerCoordinator
     
     var body: some View {
         VStack(spacing: 20) {
@@ -42,58 +40,70 @@ private struct SinglePlayerTestView: View {
                 .foregroundStyle(.secondary)
             
             if coordinator.duration > 0 {
-                Slider(
-                    value: Binding(
-                        get: { isDraggingSlider ? dragTime : coordinator.currentTime },
-                        set: { dragTime = $0 }
-                    ),
-                    in: 0...coordinator.duration,
-                    onEditingChanged: { editing in
-                        if editing {
-                            dragTime = coordinator.currentTime
-                            isDraggingSlider = true
-                        } else {
-                            coordinator.seek(to: dragTime)
-                            isDraggingSlider = false
-                        }
-                    }
-                )
-                
-                HStack {
-                    Text(formatTime(coordinator.currentTime))
-                    Spacer()
-                    Text(formatTime(coordinator.duration))
-                }
-                .font(.caption.monospacedDigit())
+                PlaybackScrubberView(coordinator: coordinator)
             }
             
             HStack(spacing: 28) {
                 Button("-5s") {
-                    let target = max(0, coordinator.currentTime - 5)
-                    coordinator.seek(to: max(0, target))
+                    coordinator.seek(to: coordinator.currentTime - 5)
                 }
-                
+
                 Button(coordinator.state == .playing ? "Pausar" : "Play") {
                     if coordinator.state == .playing {
                         coordinator.pause()
                     } else {
-                        if coordinator.state == .ended {
-                            coordinator.seek(to: 0)
-                        }
                         coordinator.play()
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                
+
                 Button("+5s") {
-                    let target = min(coordinator.duration, coordinator.currentTime + 5)
-                    coordinator.seek(to: target)
+                    coordinator.seek(to: coordinator.currentTime + 5)
                 }
             }
         }
         .padding()
     }
-    
+}
+
+private struct PlaybackScrubberView: View {
+    let coordinator: PlayerCoordinator
+
+    @State private var isDraggingSlider = false
+    @State private var dragTime: Double = 0
+
+    private var displayedTime: Double {
+        isDraggingSlider ? dragTime : coordinator.currentTime
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Slider(
+                value: Binding(
+                    get: { displayedTime },
+                    set: { dragTime = $0 }
+                ),
+                in: 0...coordinator.duration,
+                onEditingChanged: { editing in
+                    if editing {
+                        dragTime = coordinator.currentTime
+                        isDraggingSlider = true
+                    } else {
+                        coordinator.seek(to: dragTime)
+                        isDraggingSlider = false
+                    }
+                }
+            )
+
+            HStack {
+                Text(formatTime(displayedTime))
+                Spacer()
+                Text(formatTime(coordinator.duration))
+            }
+            .font(.caption.monospacedDigit())
+        }
+    }
+
     private func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite else { return "0:00" }
         let total = Int(seconds)
