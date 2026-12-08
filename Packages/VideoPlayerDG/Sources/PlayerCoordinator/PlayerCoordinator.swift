@@ -6,12 +6,11 @@
 //
 
 import Foundation
+import Observation
 import PlayerCore
 import AdsCore
 
-/// Orquestador principal que centraliza el estado del reproductor y gestiona
-/// la comunicación entre el motor de contenido y el proveedor de anuncios.
-
+/// Coordinates playback state and events between the media engine and an optional ad provider.
 @MainActor
 @Observable
 public final class PlayerCoordinator {
@@ -19,25 +18,44 @@ public final class PlayerCoordinator {
     public private(set) var currentTime: Double = 0
     public private(set) var duration: Double = 0
     
+    /// A Boolean value indicating whether playback audio is muted.
+    public var isMuted: Bool {
+        didSet {
+            guard isMuted != oldValue else { return }
+            engine.isMuted = isMuted
+        }
+    }
+    
     private let engine: any PlaybackEngine
     private let adProvider: (any AdProvider)?
     
+    /// Creates a coordinator managing the given playback engine and optional ad provider.
+    ///
+    /// - Parameters:
+    ///   - engine: The underlying playback engine.
+    ///   - adProvider: An optional ad provider coordinated with content playback.
     public init(
         engine: any PlaybackEngine,
         adProvider: (any AdProvider)? = nil
     ) {
         self.engine = engine
         self.adProvider = adProvider
+        self.isMuted = engine.isMuted
+        
         self.engine.delegate = self
         self.adProvider?.delegate = self
     }
     
     // MARK: - Video API
     
+    /// Loads the media resource at the specified URL.
+    ///
+    /// - Parameter url: The local or remote URL of the media asset.
     public func load(url: URL) async {
         await engine.load(url: url)
     }
     
+    /// Releases the active media resource and resets observable playback state.
     public func unload() {
         engine.unload()
         if state != engine.state { state = engine.state }
@@ -45,14 +63,19 @@ public final class PlayerCoordinator {
         if duration != engine.duration { duration = engine.duration }
     }
     
+    /// Starts or resumes content playback.
     public func play() {
         engine.play()
     }
     
+    /// Pauses content playback.
     public func pause() {
         engine.pause()
     }
     
+    /// Seeks content playback to the specified time.
+    ///
+    /// - Parameter time: The position, in seconds.
     public func seek(to time: Double) {
         engine.seek(to: time)
     }
@@ -83,8 +106,8 @@ extension PlayerCoordinator: PlaybackEngineDelegate {
 
 extension PlayerCoordinator: AdProviderDelegate {
     public func adProviderDidRequestContentPause(_ provider: AdProvider) {
-        engine.pause()
         state = .playingAd
+        engine.pause()
     }
     
     public func adProviderDidRequestContentResume(_ provider: AdProvider) {

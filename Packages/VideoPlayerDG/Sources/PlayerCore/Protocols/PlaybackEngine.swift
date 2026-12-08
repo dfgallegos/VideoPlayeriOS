@@ -1,38 +1,11 @@
 //
-//  File.swift
+//  PlaybackEngine.swift
 //  VideoPlayerDG
 //
-//  Created by Dario Gallegos Quishpe(UST,ES) on 1/10/26.
+//  Created by Dario Gallegos on 7/12/26.
 //
 
 import Foundation
-
-/// Errors that can occur while loading or playing media.
-public enum PlayerError: Error, Equatable, Sendable {
-    /// The media asset cannot be played by the underlying engine.
-    case notPlayable
-    /// Loading the media resource failed.
-    case loadFailed(reason: String?)
-    /// An error occurred during active playback.
-    case playbackFailed(reason: String?)
-}
-
-public enum PlayerState: Equatable, Sendable {
-    case idle
-    case loading
-    case playing
-    case paused
-    case playingAd
-    case ended
-    case error(PlayerError)
-}
-
-@MainActor
-public protocol PlaybackEngineDelegate: AnyObject {
-    func engine(_ engine: PlaybackEngine, didChangeState state: PlayerState)
-    func engine(_ engine: PlaybackEngine, didUpdateCurrentTime time: Double)
-    func engine(_ engine: PlaybackEngine, didUpdateDuration newDuration: Double)
-}
 
 /// A playback engine capable of loading and controlling media playback.
 @MainActor
@@ -41,6 +14,9 @@ public protocol PlaybackEngine: AnyObject {
     var state: PlayerState { get }
     var currentTime: Double { get }
     var duration: Double { get }
+    
+    /// A boolean value indicating whether audio output is muted.
+    var isMuted: Bool { get set }
     
     /// Loads the media resource at the specified URL.
     ///

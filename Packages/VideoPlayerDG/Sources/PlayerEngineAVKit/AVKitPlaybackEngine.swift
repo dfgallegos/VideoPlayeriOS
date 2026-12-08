@@ -30,6 +30,12 @@ public final class AVKitPlaybackEngine: PlaybackEngine {
         }
     }
     
+    /// A Boolean value indicating whether audio output is muted.
+    public var isMuted: Bool {
+        get { player.isMuted }
+        set { player.isMuted = newValue }
+    }
+    
     public let player: AVPlayer
     
     private let loader: any AVAssetLoading
